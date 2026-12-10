@@ -5,92 +5,22 @@ Run with:  streamlit run app/streamlit_app.py
 
 from __future__ import annotations
 
-import sys
-from datetime import date, timedelta
-from pathlib import Path
+from datetime import date
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from weatherplanner import data, stats  # noqa: E402
-from weatherplanner.locations import PRESETS, Place  # noqa: E402
-
 st.set_page_config(page_title="Weather Odds", page_icon="☀️", layout="wide")
 
-# Categorical slots (fixed order, validated for CVD separation on adjacent pairs)
-SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
-BLUE_RAMP = [
-    [0.0, "#cce3fd"], [0.2, "#9dc8f7"], [0.4, "#6aabf1"],
-    [0.6, "#338ced"], [0.8, "#2370cd"], [1.0, "#0e3d7e"],
-]
-MAX_COMPARE = len(SERIES)
-MONTH_TICKS = dict(tickformat="%b", dtick="M1", ticklabelmode="period")
-
-
-# ---------------------------------------------------------------------------
-# Data access (cached)
-# ---------------------------------------------------------------------------
-
-@st.cache_data(show_spinner=False, max_entries=24)
-def load_hourly(lat: float, lon: float, y0: int, y1: int) -> pd.DataFrame:
-    return data.load_hourly(lat, lon, y0, y1)
-
-
-@st.cache_data(show_spinner=False, max_entries=48)
-def _window_flags(lat, lon, y0, y1, start_h, end_h, crit_tuple):
-    w = stats.window_summary(data.load_hourly(lat, lon, y0, y1), start_h, end_h)
-    return w, stats.event_flags(w, stats.EventCriteria(*crit_tuple))
-
-
-def event_window_flags(place: Place, y0, y1, start_h, end_h, crit: stats.EventCriteria):
-    """Window summary + pass/fail flags for a venue (cached per settings)."""
-    with st.spinner(f"Loading ERA5 history for {place.name}…"):
-        return _window_flags(place.lat, place.lon, y0, y1, start_h, end_h,
-                             (crit.max_rain_mm, crit.max_gust_kmh, crit.min_temp_c, crit.max_temp_c))
-
-
-def load_with_progress(place: Place, y0: int, y1: int) -> pd.DataFrame:
-    """Load data, showing a progress bar when the disk cache is cold."""
-    try:
-        return load_hourly(place.lat, place.lon, y0, y1)
-    except Exception:  # pragma: no cover - surfaced in UI
-        st.error(f"Could not download data for {place.name}. Try again in a minute.")
-        st.stop()
-
-
-@st.cache_data(show_spinner=False)
-def geocode(q: str) -> list[dict]:
-    return data.geocode(q)
-
-
-def all_places() -> list[Place]:
-    return PRESETS + st.session_state.get("custom_places", [])
-
-
-def place_by_label(label: str) -> Place:
-    return next(p for p in all_places() if p.label == label)
-
-
-def pct(x: float) -> str:
-    return "–" if x is None or np.isnan(x) else f"{100 * x:.0f}%"
-
-
-def style_fig(fig: go.Figure, height: int = 380, yaxis_pct: bool = True) -> go.Figure:
-    fig.update_layout(
-        height=height,
-        margin=dict(l=10, r=10, t=30, b=10),
-        hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
-    )
-    fig.update_xaxes(showgrid=False)
-    fig.update_yaxes(gridcolor="rgba(128,128,128,0.18)", zeroline=False)
-    if yaxis_pct:
-        fig.update_yaxes(tickformat=".0%", range=[0, 1.02])
-    return fig
+import shortlist  # noqa: E402
+from ui import (  # noqa: E402
+    BLUE_RAMP, MAX_COMPARE, MONTH_TICKS, SERIES, all_places, event_window_flags, geocode,
+    load_with_progress, pct, place_by_label, style_fig,
+)
+from weatherplanner import data, stats  # noqa: E402
+from weatherplanner.locations import PRESETS, Place  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -180,9 +110,6 @@ with tab_event:
         ev_t_lo, ev_t_hi = k3.slider("Comfortable afternoon high (°C)", 0, 40, (15, 28))
     crit = stats.EventCriteria(max_rain, max_gust, ev_t_lo, ev_t_hi)
 
-    with st.spinner(f"Loading {y1 - y0 + 1} years of hourly ERA5 data for {ev_place.name}…"):
-        hourly = load_with_progress(ev_place, y0, y1)
-    del hourly
     window, flags = event_window_flags(ev_place, y0, y1, start_h, end_h, crit)
 
     clim = {k: stats.climatology(flags[k], half_window) for k in ["dry", "calm", "comfortable", "all"]}
@@ -205,116 +132,9 @@ with tab_event:
     )
 
     # --- Compare a shortlist of dates (and venues) -------------------------
-    st.markdown("#### Compare your shortlist")
-    st.caption("Add the dates you're choosing between. You can also change the venue per row, "
-               "e.g. to weigh *Cotswolds on 12 June* against *Kent on 19 June*. "
-               "All rows use the hours and thresholds above.")
-    if "shortlist" not in st.session_state:
-        st.session_state.shortlist = pd.DataFrame({
-            "Date": [ev_date + timedelta(days=7 * i) for i in range(3)],
-            "Venue": [ev_place.label] * 3,
-        })
-    edited = st.data_editor(
-        st.session_state.shortlist, num_rows="dynamic", hide_index=True, key="shortlist_editor",
-        column_config={
-            "Date": st.column_config.DateColumn("Date", format="ddd D MMM YYYY", required=True),
-            "Venue": st.column_config.SelectboxColumn("Venue", options=labels, required=True,
-                                                      default=ev_place.label),
-        },
-    )
-    cands = edited.dropna().drop_duplicates().head(MAX_COMPARE)
+    shortlist.render(ev_place, ev_date, labels, crit, y0, y1, start_h, end_h, half_window)
 
-    if len(cands) < 2:
-        st.info("Add at least two dates to compare.")
-    else:
-        rows, rates, records = [], {}, {}
-        for _, r in cands.iterrows():
-            d = pd.Timestamp(r["Date"])
-            p = place_by_label(r["Venue"])
-            w, f = event_window_flags(p, y0, y1, start_h, end_h, crit)
-            doy = stats.date_to_doy(d.month, d.day)
-            near = stats.around(doy, half_window)
-            near_w = stats.select_days(w, near)
-            name = f"{d.day} {d:%b %Y}" + ("" if p == ev_place else f" · {p.name}")
-            rates[name] = stats.yearly_rates(f["all"], doy, half_window)
-            lo, hi = stats.bootstrap_interval(rates[name])
-            ex = w[(w.index.month == d.month) & (w.index.day == d.day)]
-            records[name] = (ex["rain"] <= crit.max_rain_mm + 1e-6).groupby(ex.index.year).first()
-            rows.append({
-                "Option": name, "Weekday": f"{d:%A}",
-                "All three ✔": float(stats.select_days(f, near)["all"].mean()),
-                "lo": lo, "hi": hi,
-                "Dry": float(stats.select_days(f, near)["dry"].mean()),
-                "Calm": float(stats.select_days(f, near)["calm"].mean()),
-                "Comfortable": float(stats.select_days(f, near)["comfortable"].mean()),
-                "Washout (≥5 mm)": float((near_w["rain"] >= 5).mean()),
-                "Typical high °C": float(near_w["tmax"].median()),
-                "Dry on exact date": f"{int(records[name].sum())} of {len(records[name])} yrs",
-            })
-        res = pd.DataFrame(rows).sort_values("All three ✔", ascending=False).reset_index(drop=True)
-
-        # Verdict: is the best option genuinely better than the runner-up?
-        best, second = res.iloc[0], res.iloc[1]
-        cmp = stats.paired_difference(rates[best["Option"]], rates[second["Option"]])
-        if cmp["tied"]:
-            st.info(
-                f"**{best['Option']}** edges it ({pct(best['All three ✔'])} vs "
-                f"{pct(second['All three ✔'])}), but that gap is within normal year-to-year "
-                f"variation. **Weather-wise these are a tie**: choose on venue, cost or guests."
-            )
-        else:
-            st.success(
-                f"**{best['Option']}** is the better bet: about **{100 * cmp['diff']:.0f} percentage "
-                f"points** more likely to be dry, calm and comfortable than {second['Option']} "
-                f"(90% range {100 * cmp['lo']:.0f}–{100 * cmp['hi']:.0f} pts)."
-            )
-
-        left, right = st.columns([1, 1.25])
-        with left:
-            dots = go.Figure(go.Scatter(
-                x=res["All three ✔"], y=res["Option"], mode="markers",
-                marker=dict(color=SERIES[1], size=12, line=dict(color="white", width=2)),
-                error_x=dict(type="data", symmetric=False, color="rgba(128,128,128,0.7)", thickness=2,
-                             array=res["hi"] - res["All three ✔"],
-                             arrayminus=res["All three ✔"] - res["lo"]),
-                customdata=np.stack([res["lo"], res["hi"]], axis=1),
-                hovertemplate="%{y}: %{x:.0%} (90% range %{customdata[0]:.0%}–%{customdata[1]:.0%})"
-                              "<extra></extra>",
-            ))
-            dots.update_yaxes(autorange="reversed")
-            dots.update_xaxes(tickformat=".0%", range=[0, 1], title="Chance of all three ✔")
-            dots.update_layout(hovermode="closest")
-            st.plotly_chart(style_fig(dots, height=80 + 50 * len(res), yaxis_pct=False), width="stretch")
-            st.caption("Bars show the 90% range from resampling years. Overlapping bars "
-                       "mean the history can't separate the options.")
-        with right:
-            st.dataframe(
-                res.drop(columns=["lo", "hi"]), hide_index=True, width="stretch",
-                column_config={
-                    **{c: st.column_config.ProgressColumn(c, format="percent", min_value=0, max_value=1)
-                       for c in ["All three ✔", "Dry", "Calm", "Comfortable"]},
-                    "Washout (≥5 mm)": st.column_config.NumberColumn(format="percent",
-                        help="Chance of 5 mm+ during your hours: a properly wet event."),
-                    "Typical high °C": st.column_config.NumberColumn(format="%.0f"),
-                },
-            )
-
-        # Head-to-head history: was each exact date dry, year by year?
-        with st.expander("Year-by-year: was each exact date dry during your hours?"):
-            hist = pd.DataFrame(records).T.reindex(res["Option"])
-            z = hist.astype(float).to_numpy()
-            text = np.where(np.isnan(z), "", np.where(z == 1, "dry", "wet"))
-            hm = go.Figure(go.Heatmap(
-                z=z, x=hist.columns, y=hist.index, zmin=0, zmax=1, xgap=2, ygap=2,
-                colorscale=[[0, "#d9d9d9"], [1, SERIES[0]]], showscale=False,
-                text=text, hovertemplate="%{y}, %{x}: %{text}<extra></extra>",
-            ))
-            hm.update_yaxes(autorange="reversed")
-            hm.update_layout(hovermode="closest")
-            st.plotly_chart(style_fig(hm, height=80 + 40 * len(hist), yaxis_pct=False), width="stretch")
-            st.caption("Blue = dry, grey = wet. Columns where every option was wet are "
-                       "the summers no date would have saved.")
-
+    st.divider()
     # --- Through-the-year chart -------------------------------------------
     st.markdown("#### Odds through the year")
     x = stats.doy_to_ref_date(np.arange(stats.N_DAYS))

@@ -254,6 +254,42 @@ class EventCriteria:
     max_temp_c: float = 30.0      # ...and no hotter than this
 
 
+RAIN_BANDS = ["Dry", "Light (under 1 mm)", "Moderate (1–5 mm)", "Washout (5 mm+)"]
+
+
+def rain_bands(window: pd.DataFrame, days: np.ndarray, dry_mm: float) -> dict:
+    """Share of days whose window rain falls in each severity band.
+
+    "Dry" uses the user's threshold; the bands always sum to 1.
+    """
+    r = select_days(window, days)["rain"]
+    dry = r <= dry_mm + 1e-6
+    light = ~dry & (r < 1)
+    moderate = ~dry & (r >= 1) & (r < 5)
+    washout = ~dry & (r >= 5)
+    return dict(zip(RAIN_BANDS, [float(m.mean()) for m in (dry, light, moderate, washout)]))
+
+
+def hourly_profile(hourly: pd.DataFrame, days: np.ndarray, gust_limit: float) -> pd.DataFrame:
+    """Typical weather for each hour of the day (local time) over a set of days.
+
+    Row h describes the hour h:00-h+1:00: chance of measurable rain
+    (>= 0.1 mm), chance of a gust above `gust_limit`, and median temperature
+    at h:00.
+    """
+    acc = hourly[["precipitation", "wind_gusts_10m"]].copy()
+    acc.index = acc.index - pd.Timedelta(hours=1)  # hour-ending -> hour-starting
+    acc = acc[np.isin(doy365(acc.index), days)]
+    ha = acc.index.hour
+    inst = hourly["temperature_2m"]
+    inst = inst[np.isin(doy365(inst.index), days)]
+    return pd.DataFrame({
+        "p_rain": (acc["precipitation"] >= 0.1).groupby(ha).mean(),
+        "p_gust": (acc["wind_gusts_10m"] > gust_limit).groupby(ha).mean(),
+        "temp": inst.groupby(inst.index.hour).median(),
+    }).rename_axis("hour")
+
+
 def event_flags(window: pd.DataFrame, c: EventCriteria) -> pd.DataFrame:
     flags = pd.DataFrame(index=window.index)
     flags["dry"] = window["rain"] <= c.max_rain_mm + 1e-6
