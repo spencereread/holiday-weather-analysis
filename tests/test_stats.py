@@ -115,6 +115,31 @@ def test_seed_encoding_round_trip(tmp_path):
     assert np.allclose(back.to_numpy(), df.to_numpy(), atol=0.051)
 
 
+def test_rain_bands_sum_to_one():
+    df = synthetic_hourly(range(2001, 2003))
+    days = pd.date_range("2001-06-01", "2001-06-04")
+    for d, mm in zip(days, [0.1, 0.5, 2.0, 8.0]):  # light, light, moderate, washout
+        df.loc[d + pd.Timedelta(hours=15), "precipitation"] = mm
+    w = stats.window_summary(df, 12, 19)
+    bands = stats.rain_bands(w, np.arange(151, 155), dry_mm=0.2)  # 1-4 June
+    assert sum(bands.values()) == pytest.approx(1.0)
+    # 2001: dry=0.1mm day counts as dry; 2002: all 4 dry -> 8 days total
+    assert bands["Dry"] == pytest.approx(5 / 8)
+    assert bands["Light (under 1 mm)"] == pytest.approx(1 / 8)
+    assert bands["Washout (5 mm+)"] == pytest.approx(1 / 8)
+
+
+def test_hourly_profile():
+    df = synthetic_hourly(range(2001, 2003))
+    # rain stamped 15:00 fell 14:00-15:00 -> belongs to hour 14
+    df.loc[df.index.hour == 15, "precipitation"] = 1.0
+    df["temperature_2m"] = df.index.hour.astype(float)
+    prof = stats.hourly_profile(df, np.arange(150, 160), gust_limit=50)
+    assert prof.loc[14, "p_rain"] == 1 and prof.loc[15, "p_rain"] == 0
+    assert prof.loc[9, "temp"] == 9
+    assert prof["p_gust"].max() == 0
+
+
 def test_period_split():
     dates = pd.date_range("2001-01-01", "2010-12-31", freq="D")
     flags = pd.Series(dates.year >= 2006, index=dates)
